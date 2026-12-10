@@ -1,0 +1,5 @@
+{
+  "name": "codex-dispatch",
+  "version": "2.0.0",
+  "description": "Bidirectional-safe Antigravity <-> Codex dispatch bridge (app-server visible & resumable), blind read-only plan mode, anti-nesting & cooldown guardrails, and unlimited verify-until-pass loop with anti-stuck circuit breaker."
+}
