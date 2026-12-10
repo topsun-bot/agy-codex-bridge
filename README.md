@@ -19,7 +19,7 @@
 把下面这句话直接发给你的 **Antigravity** 或 **Codex**：
 
 ```text
-帮我安装这个仓库：https://github.com/dingyi0219/agy-codex-bridge
+帮我安装这个仓库：https://github.com/topsun-bot/agy-codex-bridge
 ```
 
 > ### 🤖 给执行安装的 AI Agent 的强制步骤（安装协议）
@@ -41,7 +41,7 @@
 ### 方式二：终端手动一键安装（交互式）
 
 ```bash
-git clone https://github.com/dingyi0219/agy-codex-bridge.git
+git clone https://github.com/topsun-bot/agy-codex-bridge.git
 cd agy-codex-bridge
 bash install.sh
 ```
