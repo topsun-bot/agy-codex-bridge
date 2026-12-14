@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cross-platform installer for agy-codex-bridge (Antigravity <-> Codex bidirectional dispatch v2.0).
+Cross-platform installer for agy-codex-bridge (Antigravity <-> Codex bidirectional dispatch v2.1).
 
 Supports:
 - Interactive mode (default): asks a clear 2-option question:
@@ -274,7 +274,7 @@ def install(home_dir: Path, extra_agents: List[str]) -> Dict[str, object]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="install.py",
-        description="Install Antigravity <-> Codex bidirectional dispatch bridge (v2.0).",
+        description="Install Antigravity <-> Codex bidirectional dispatch bridge (v2.1).",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -304,7 +304,7 @@ def main() -> int:
     result = install(home_dir, extra_agents)
     core = probe_core_tools()
 
-    print("\n=== 安装完成 (agy-codex-bridge v2.0) ===")
+    print("\n=== 安装完成 (agy-codex-bridge v2.1) ===")
     print(f"共用护栏目录 : {result['shared_dir']}")
     print(f"AGY 侧插件   : {result['agy_plugin']}")
     print(f"Codex 侧技能 : {result['codex_skill']}")

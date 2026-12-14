@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Antigravity <-> Codex App-Server Bridge
+Antigravity <-> Codex Bridge (v2.1)
 
-Uses Codex's official `codex app-server` JSON-RPC v2 protocol over stdio so that:
-1. Every dispatched task creates or resumes a real Codex thread stored in
-   ~/.codex/state_5.sqlite (source=vscode) and is directly visible in Codex Desktop.
-2. Both Antigravity (follow-up / auto-fix rounds) and the user (Codex Desktop UI
-   or `codex resume <THREAD_ID>`) can resume the exact same thread seamlessly.
-3. Antigravity runs this script as an async background task and is automatically
-   woken up when the turn completes to perform independent verification.
+Default mode (hidden from Codex Desktop sidebar):
+- Uses official `codex exec --json` and `codex exec resume --json` (`source=exec`)
+  so dispatched tasks do NOT clutter the Codex Desktop sidebar, while still
+  persisting full resumable threads (`codex_bridge.py resume` / `codex resume <THREAD_ID>`).
+
+Optional `--visible` mode:
+- Uses official `codex app-server --stdio` JSON-RPC v2 (`source=vscode`) when the
+  user explicitly wants the thread displayed in the Codex Desktop sidebar.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ MIN_CODEX_VERSION = (0, 166, 0)
 CLIENT_INFO = {
     "name": "antigravity-codex-bridge",
     "title": "Antigravity Codex Bridge",
-    "version": "2.0.0",
+    "version": "2.1.0",
 }
 
 
@@ -533,6 +534,207 @@ def resolve_last_thread_id(client: CodexAppServerClient, cwd: Optional[str]) -> 
     raise RuntimeError(f"Could not find any previous thread to resume (cwd={cwd or 'any'}).")
 
 
+def execute_codex_exec(
+    codex_bin: str,
+    cwd: str,
+    prompt_text: str,
+    thread_id: Optional[str],
+    sandbox: Optional[str],
+    approval: Optional[str],
+    model: Optional[str],
+    effort: Optional[str],
+    timeout_sec: int,
+) -> Tuple[str, Dict[str, Any], str]:
+    """
+    Run Codex via `codex exec --json` / `codex exec resume --json` (source=exec).
+    Threads stay hidden from the Codex Desktop sidebar while remaining fully resumable.
+    """
+    env = guard.make_child_env(
+        os.environ,
+        caller="antigravity",
+        target="codex",
+        parent_id=os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+    )
+    npm_bin = str(Path.home() / ".npm-global" / "bin")
+    env["PATH"] = f"{npm_bin}:{env.get('PATH', '')}"
+
+    is_resume = bool(thread_id)
+    if is_resume:
+        cmd: List[str] = [codex_bin, "exec", "resume", "--json", "--skip-git-repo-check"]
+        if model:
+            cmd.extend(["-m", model])
+        if sandbox:
+            cmd.extend(["-c", f'sandbox_mode="{sandbox}"'])
+        if approval:
+            cmd.extend(["-c", f'approval_policy="{approval}"'])
+        if effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        cmd.extend([str(thread_id), "-"])
+    else:
+        cmd = [codex_bin, "exec", "--json", "--skip-git-repo-check", "-C", cwd]
+        if sandbox:
+            cmd.extend(["-s", sandbox])
+        if model:
+            cmd.extend(["-m", model])
+        if approval:
+            cmd.extend(["-c", f'approval_policy="{approval}"'])
+        if effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        cmd.append("-")
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    stderr_tail: "collections.deque[str]" = collections.deque(maxlen=80)
+    stdout_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+    def _read_out() -> None:
+        try:
+            for line in proc.stdout:
+                stdout_q.put(line)
+        finally:
+            stdout_q.put(None)
+
+    def _read_err() -> None:
+        for line in proc.stderr:
+            s = line.rstrip("\n")
+            if s:
+                stderr_tail.append(s)
+
+    threading.Thread(target=_read_out, daemon=True).start()
+    threading.Thread(target=_read_err, daemon=True).start()
+
+    try:
+        proc.stdin.write(prompt_text)
+        if not prompt_text.endswith("\n"):
+            proc.stdin.write("\n")
+        proc.stdin.close()
+    except Exception:
+        pass
+
+    resolved_tid = thread_id or ""
+    completed_messages: List[str] = []
+    tool_stats: Dict[str, int] = collections.Counter()
+    errors: List[str] = []
+    usage: Dict[str, Any] = {}
+    status = "unknown"
+    turn_error: Optional[Any] = None
+    timed_out = False
+    interrupted = False
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+        print(f"[codex-bridge] received signal {signum}, terminating codex exec...", file=sys.stderr, flush=True)
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    deadline = time.monotonic() + float(timeout_sec)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                status = "timeout"
+                print(f"[codex-bridge] timeout ({timeout_sec}s) reached, terminating codex exec...", file=sys.stderr, flush=True)
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                break
+            try:
+                raw_line = stdout_q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                continue
+            if raw_line is None:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                stderr_tail.append(f"[non-json stdout] {line[:200]}")
+                continue
+            ev_type = ev.get("type", "")
+            if ev_type == "thread.started":
+                if ev.get("thread_id"):
+                    resolved_tid = str(ev["thread_id"])
+                    print(
+                        f"[codex-bridge] hidden exec thread started: {resolved_tid} | {cwd}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            elif ev_type == "item.completed":
+                item = ev.get("item") or {}
+                item_type = item.get("type", "")
+                if item_type:
+                    tool_stats[item_type] += 1
+                if item_type in ("agent_message", "agentMessage"):
+                    txt = item.get("text") or ""
+                    if txt:
+                        completed_messages.append(txt)
+            elif ev_type == "turn.completed":
+                status = "completed"
+                if isinstance(ev.get("usage"), dict):
+                    usage = ev["usage"]
+            elif ev_type in ("turn.failed", "error"):
+                err_obj = ev.get("error") or ev
+                turn_error = err_obj
+                errors.append(json.dumps(err_obj, ensure_ascii=False))
+                status = "failed"
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
+    rc = proc.returncode
+    final_text = "\n\n".join(completed_messages).strip()
+    if interrupted and status == "unknown":
+        status = "interrupted"
+    elif status == "unknown":
+        status = "completed" if (rc == 0 and final_text) else f"failed(rc={rc})"
+    elif status == "completed" and rc not in (0, None):
+        status = f"failed(rc={rc})"
+
+    return (
+        resolved_tid,
+        {
+            "turn_id": "",
+            "status": status,
+            "timed_out": timed_out,
+            "final_text": final_text,
+            "turn_error": turn_error,
+            "errors": errors,
+            "item_counts": dict(tool_stats),
+            "usage": usage,
+        },
+        "\n".join(stderr_tail),
+    )
+
+
 def finalize_and_report(
     action: str,
     thread_id: str,
@@ -548,6 +750,7 @@ def finalize_and_report(
     notify: bool,
     record_history: bool,
     stderr_tail: str,
+    visible: bool = False,
 ) -> int:
     duration_sec = round(time.monotonic() - t0, 2)
     finished_at = utc_now_iso()
@@ -567,6 +770,7 @@ def finalize_and_report(
     meta = {
         "action": action,
         "status": status,
+        "visible": visible,
         "thread_id": thread_id,
         "turn_id": turn_result.get("turn_id", ""),
         "title": title,
@@ -581,6 +785,7 @@ def finalize_and_report(
         "resume_cli": resume_cli,
         "resume_bridge": resume_bridge,
         "item_counts": turn_result.get("item_counts", {}),
+        "usage": turn_result.get("usage", {}),
         "turn_error": turn_result.get("turn_error"),
         "errors": turn_result.get("errors", []),
         "git_status": git_status,
@@ -626,7 +831,10 @@ def finalize_and_report(
     print(f"CWD: {cwd}")
     print(f"DURATION_SEC: {duration_sec}")
     print(f"CODEX: {codex_version} ({codex_bin})")
-    print("CODEX_DESKTOP: Visible in Codex Desktop sidebar (app-server thread)")
+    if visible:
+        print("CODEX_DESKTOP: Visible in Codex Desktop sidebar (app-server thread, --visible)")
+    else:
+        print("CODEX_DESKTOP: Hidden from Codex Desktop sidebar (source=exec; pass --visible to show)")
     print(f"RESUME_CLI: {resume_cli}")
     print(f"RESUME_BRIDGE: {resume_bridge}")
     if meta["output_file"]:
@@ -717,51 +925,70 @@ def _run_new_thread(args: argparse.Namespace, action: str, blind_plan: bool) -> 
 
     started_at = utc_now_iso()
     t0 = time.monotonic()
-    client = CodexAppServerClient(codex_bin)
-    try:
-        client.start()
-    except Exception as exc:
-        guard.record_failure("codex", str(exc))
-        raise
-    try:
-        start_params: Dict[str, Any] = {
-            "cwd": cwd,
-            "ephemeral": False,
-            "approvalPolicy": args.approval,
-        }
-        if sandbox:
-            start_params["sandbox"] = sandbox
-        if args.model:
-            start_params["model"] = args.model
+    visible = bool(getattr(args, "visible", False))
 
-        res = client.request("thread/start", start_params, timeout=30.0) or {}
-        thread_obj = res.get("thread") or {}
-        thread_id = thread_obj.get("id")
-        if not thread_id:
-            raise RuntimeError(f"thread/start did not return thread.id: {res}")
-
+    if not visible:
         try:
-            client.request("thread/name/set", {"threadId": thread_id, "name": title}, timeout=15.0)
+            thread_id, turn_result, stderr_tail = execute_codex_exec(
+                codex_bin=codex_bin,
+                cwd=cwd,
+                prompt_text=prompt_text,
+                thread_id=None,
+                sandbox=sandbox,
+                approval=args.approval,
+                model=args.model,
+                effort=args.effort,
+                timeout_sec=args.timeout,
+            )
         except Exception as exc:
-            print(f"[codex-bridge] warning: thread/name/set failed: {exc}", file=sys.stderr, flush=True)
+            guard.record_failure("codex", str(exc))
+            raise
+    else:
+        client = CodexAppServerClient(codex_bin)
+        try:
+            client.start()
+        except Exception as exc:
+            guard.record_failure("codex", str(exc))
+            raise
+        try:
+            start_params: Dict[str, Any] = {
+                "cwd": cwd,
+                "ephemeral": False,
+                "approvalPolicy": args.approval,
+            }
+            if sandbox:
+                start_params["sandbox"] = sandbox
+            if args.model:
+                start_params["model"] = args.model
 
-        print(f"[codex-bridge] thread created ({action}): {thread_id} | {title} | {cwd}", file=sys.stderr, flush=True)
-        turn_result = execute_turn(
-            client=client,
-            thread_id=thread_id,
-            prompt_text=prompt_text,
-            cwd=cwd,
-            approval=args.approval,
-            model=args.model,
-            effort=args.effort,
-            timeout_sec=args.timeout,
-        )
-        stderr_tail = client.stderr_summary()
-    except Exception as exc:
-        guard.record_failure("codex", str(exc))
-        raise
-    finally:
-        client.close()
+            res = client.request("thread/start", start_params, timeout=30.0) or {}
+            thread_obj = res.get("thread") or {}
+            thread_id = thread_obj.get("id")
+            if not thread_id:
+                raise RuntimeError(f"thread/start did not return thread.id: {res}")
+
+            try:
+                client.request("thread/name/set", {"threadId": thread_id, "name": title}, timeout=15.0)
+            except Exception as exc:
+                print(f"[codex-bridge] warning: thread/name/set failed: {exc}", file=sys.stderr, flush=True)
+
+            print(f"[codex-bridge] thread created ({action}): {thread_id} | {title} | {cwd}", file=sys.stderr, flush=True)
+            turn_result = execute_turn(
+                client=client,
+                thread_id=thread_id,
+                prompt_text=prompt_text,
+                cwd=cwd,
+                approval=args.approval,
+                model=args.model,
+                effort=args.effort,
+                timeout_sec=args.timeout,
+            )
+            stderr_tail = client.stderr_summary()
+        except Exception as exc:
+            guard.record_failure("codex", str(exc))
+            raise
+        finally:
+            client.close()
 
     return finalize_and_report(
         action=action,
@@ -778,6 +1005,7 @@ def _run_new_thread(args: argparse.Namespace, action: str, blind_plan: bool) -> 
         notify=not args.no_notify,
         record_history=not args.no_history,
         stderr_tail=stderr_tail,
+        visible=visible,
     )
 
 
@@ -807,62 +1035,112 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
     started_at = utc_now_iso()
     t0 = time.monotonic()
-    client = CodexAppServerClient(codex_bin)
-    try:
-        client.start()
-    except Exception as exc:
-        guard.record_failure("codex", str(exc))
-        raise
-    try:
+    visible = bool(getattr(args, "visible", False))
+    explicit_cwd = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else None
+    if explicit_cwd and not os.path.isdir(explicit_cwd):
+        raise FileNotFoundError(f"Target --cwd does not exist: {explicit_cwd}")
+
+    if not visible:
         thread_id = args.thread_id
+        hist_row: Optional[Dict[str, Any]] = None
         if not thread_id:
             if not args.last and not args.last_cwd:
                 raise ValueError("Pass --thread-id <UUID>, --last, or --last-cwd <DIR>.")
-            thread_id = resolve_last_thread_id(client, args.last_cwd)
+            hist = load_history(cwd=args.last_cwd, limit=1)
+            if hist and hist[0].get("thread_id"):
+                hist_row = hist[0]
+                thread_id = str(hist_row["thread_id"])
+            else:
+                # Fallback lookup in app-server if history has no record
+                tmp_client = CodexAppServerClient(codex_bin)
+                tmp_client.start()
+                try:
+                    thread_id = resolve_last_thread_id(tmp_client, args.last_cwd)
+                finally:
+                    tmp_client.close()
+        else:
+            for r in load_history(limit=50):
+                if r.get("thread_id") == thread_id:
+                    hist_row = r
+                    break
 
-        resume_params: Dict[str, Any] = {
-            "threadId": thread_id,
-            "approvalPolicy": args.approval,
-        }
-        explicit_cwd = os.path.abspath(os.path.expanduser(args.cwd)) if args.cwd else None
-        if explicit_cwd:
-            if not os.path.isdir(explicit_cwd):
-                raise FileNotFoundError(f"Target --cwd does not exist: {explicit_cwd}")
-            resume_params["cwd"] = explicit_cwd
-        if args.sandbox:
-            resume_params["sandbox"] = args.sandbox
-        if args.model:
-            resume_params["model"] = args.model
-
-        res = client.request("thread/resume", resume_params, timeout=30.0) or {}
-        thread_obj = res.get("thread") or {}
-        cwd = explicit_cwd or thread_obj.get("cwd") or os.getcwd()
-        title = thread_obj.get("name") or thread_obj.get("preview") or thread_id
-
-        if args.title:
-            title = derive_title(args.title, raw_prompt)
-            try:
-                client.request("thread/name/set", {"threadId": thread_id, "name": title}, timeout=15.0)
-            except Exception as exc:
-                print(f"[codex-bridge] warning: thread/name/set failed: {exc}", file=sys.stderr, flush=True)
-
-        print(f"[codex-bridge] thread resumed: {thread_id} | {title} | {cwd}", file=sys.stderr, flush=True)
-        turn_result = execute_turn(
-            client=client,
-            thread_id=thread_id,
-            prompt_text=prompt_text,
-            cwd=cwd,
-            approval=args.approval,
-            model=args.model,
-            effort=args.effort,
-            timeout_sec=args.timeout,
+        cwd = explicit_cwd or (hist_row.get("cwd") if hist_row else None) or os.getcwd()
+        title = (
+            derive_title(args.title, raw_prompt)
+            if args.title
+            else str((hist_row or {}).get("title") or thread_id)
         )
-        stderr_tail = client.stderr_summary()
-    except Exception as exc:
-        guard.record_failure("codex", str(exc))
-        raise
-    finally:
-        client.close()
+        try:
+            res_tid, turn_result, stderr_tail = execute_codex_exec(
+                codex_bin=codex_bin,
+                cwd=cwd,
+                prompt_text=prompt_text,
+                thread_id=thread_id,
+                sandbox=args.sandbox,
+                approval=args.approval,
+                model=args.model,
+                effort=args.effort,
+                timeout_sec=args.timeout,
+            )
+            if res_tid:
+                thread_id = res_tid
+        except Exception as exc:
+            guard.record_failure("codex", str(exc))
+            raise
+    else:
+        client = CodexAppServerClient(codex_bin)
+        try:
+            client.start()
+        except Exception as exc:
+            guard.record_failure("codex", str(exc))
+            raise
+        try:
+            thread_id = args.thread_id
+            if not thread_id:
+                if not args.last and not args.last_cwd:
+                    raise ValueError("Pass --thread-id <UUID>, --last, or --last-cwd <DIR>.")
+                thread_id = resolve_last_thread_id(client, args.last_cwd)
+
+            resume_params: Dict[str, Any] = {
+                "threadId": thread_id,
+                "approvalPolicy": args.approval,
+            }
+            if explicit_cwd:
+                resume_params["cwd"] = explicit_cwd
+            if args.sandbox:
+                resume_params["sandbox"] = args.sandbox
+            if args.model:
+                resume_params["model"] = args.model
+
+            res = client.request("thread/resume", resume_params, timeout=30.0) or {}
+            thread_obj = res.get("thread") or {}
+            cwd = explicit_cwd or thread_obj.get("cwd") or os.getcwd()
+            title = thread_obj.get("name") or thread_obj.get("preview") or thread_id
+
+            if args.title:
+                title = derive_title(args.title, raw_prompt)
+                try:
+                    client.request("thread/name/set", {"threadId": thread_id, "name": title}, timeout=15.0)
+                except Exception as exc:
+                    print(f"[codex-bridge] warning: thread/name/set failed: {exc}", file=sys.stderr, flush=True)
+
+            print(f"[codex-bridge] thread resumed: {thread_id} | {title} | {cwd}", file=sys.stderr, flush=True)
+            turn_result = execute_turn(
+                client=client,
+                thread_id=thread_id,
+                prompt_text=prompt_text,
+                cwd=cwd,
+                approval=args.approval,
+                model=args.model,
+                effort=args.effort,
+                timeout_sec=args.timeout,
+            )
+            stderr_tail = client.stderr_summary()
+        except Exception as exc:
+            guard.record_failure("codex", str(exc))
+            raise
+        finally:
+            client.close()
 
     return finalize_and_report(
         action="resume",
@@ -879,6 +1157,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         notify=not args.no_notify,
         record_history=not args.no_history,
         stderr_tail=stderr_tail,
+        visible=visible,
     )
 
 
@@ -998,16 +1277,21 @@ def add_common_turn_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-notify", action="store_true", help="Disable notify-send desktop notification")
     p.add_argument("--no-history", action="store_true", help="Do not record to dispatch history jsonl")
     p.add_argument("--force", action="store_true", help="Bypass active failure cooldown once (never bypasses anti-nesting)")
+    p.add_argument(
+        "--visible",
+        action="store_true",
+        help="Show thread in Codex Desktop sidebar via app-server (default: hidden via `codex exec` source=exec)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex_bridge.py",
-        description="Antigravity <-> Codex app-server bridge v2 (Codex Desktop visible, resumable, anti-nesting, cooldown, blind plan).",
+        description="Antigravity <-> Codex bridge v2.1 (hidden from Codex Desktop by default, resumable, anti-nesting, cooldown, blind plan).",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_run = sub.add_parser("run", help="Start a new Codex Desktop-visible thread and run a prompt")
+    p_run = sub.add_parser("run", help="Start a new Codex thread (hidden from Desktop sidebar by default) and run a prompt")
     p_run.add_argument("--cwd", required=True, help="Target working directory")
     add_common_turn_args(p_run)
     p_run.set_defaults(func=cmd_run)

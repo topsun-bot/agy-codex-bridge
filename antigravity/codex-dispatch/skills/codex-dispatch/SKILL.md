@@ -1,19 +1,19 @@
 ---
 name: codex-dispatch
-description: Automated bidirectional-safe workflow where Antigravity crafts a structured prompt (implementation or blind read-only independent proposal), dispatches it to Codex via the official app-server JSON-RPC bridge (creating or resuming threads visible in Codex Desktop), waits asynchronously for completion notification, independently verifies the work, and continuously resumes the same Codex thread until verified pass (with anti-nesting exit 5, failure cooldown exit 6, and same-error circuit breaker).
+description: Automated bidirectional-safe workflow where Antigravity crafts a structured prompt (implementation or blind read-only independent proposal), dispatches it to Codex via codex_bridge.py (hidden from Codex Desktop sidebar by default via source=exec, fully resumable; optional --visible flag), waits asynchronously for completion notification, independently verifies the work, and continuously resumes the same Codex thread until verified pass (with anti-nesting exit 5, failure cooldown exit 6, and same-error circuit breaker).
 ---
 
-# Antigravity → Codex 自动化派发、独立方案与验收工作流 (v2.0)
+# Antigravity → Codex 自动化派发、独立方案与验收工作流 (v2.1)
 
 本技能实现端到端自动化闭环：
-**用户指令 → Antigravity 判别模式（常规派活 `run` / 独立盲写方案 `plan` / 续跑 `resume`）→ 后台下发给 Codex（Codex 桌面客户端可见、防嵌套互调、带失败冷却）→ 完成后自动唤醒 Antigravity → 独立检查验收（高/中/低分级）→ 不通过则持续在同一线程自动 `resume` 修复直到验收通过（仅同类报错原地打转或外部阻塞时熔断）→ 汇报已验证结果。**
+**用户指令 → Antigravity 判别模式（常规派活 `run` / 独立盲写方案 `plan` / 续跑 `resume`）→ 后台静默下发给 Codex（默认不在 Codex 桌面客户端侧边栏显示、支持原线程 `resume`、防嵌套互调、带失败冷却）→ 完成后自动唤醒 Antigravity → 独立检查验收（高/中/低分级）→ 不通过则持续在同一线程自动 `resume` 修复直到验收通过（仅同类报错原地打转或外部阻塞时熔断）→ 汇报已验证结果。**
 
 桥接脚本路径：
 `{HOME}/.gemini/config/plugins/codex-dispatch/scripts/codex_bridge.py`
 
 ## 核心约束与护栏
 
-1. **禁止裸 `codex exec`**：统一走官方 `codex app-server` JSON-RPC v2 协议，创建的线程与 Codex 桌面客户端共享 `~/.codex/state_5.sqlite`，天然可见且支持 `resume`。
+1. **默认静默隐藏（不污染 Codex 桌面端侧边栏）**：`codex_bridge.py` 默认通过 `codex exec --json` / `codex exec resume --json` 下发（`source=exec`），不会在 Codex 桌面客户端界面显示，但仍完整持久化线程，支持原线程 `resume` 自动修复与终端 `codex resume <THREAD_ID>` 接管；仅在用户明确要求在桌面端看到时才传 `--visible`。
 2. **版本自动探测**：桥接脚本自动探测本机兼容的 `codex`（`>= 0.166.0`），避开旧版不兼容二进制。
 3. **绝不轮询**：用 `run_command` 后台启动（`WaitMsBeforeAsync: 500`、`NotificationTimeoutSeconds: 900`）后立即回复用户并停止调用工具，等待系统 `<SYSTEM_MESSAGE>` 异步唤醒。
 4. **防子助手嵌套互调（退出码 `5`）**：
@@ -96,5 +96,5 @@ python3 "{HOME}/.gemini/config/plugins/codex-dispatch/scripts/codex_bridge.py" r
   2. **外部阻塞**：缺少外部 API Key / 凭据 / 账号登录 / 系统权限 / 网络不可达 / 缺失依赖环境，或桥接触发失败冷却（退出码 `6`）。
 
 ### 第 6 步：验收通过 → 清晰交付
-交付必含：验收结论、变更清单、独立验证命令与结果、Codex 线程标题（说明可在 **Codex 客户端** 侧边栏直接查看）、`THREAD_ID` 及 `codex resume <THREAD_ID>`。
+交付必含：验收结论、变更清单、独立验证命令与结果、任务标题、`THREAD_ID` 及终端接管命令 `codex resume <THREAD_ID>`（默认不在 Codex 桌面端侧边栏显示）。
 {EXTRA_AGENTS_SECTION}

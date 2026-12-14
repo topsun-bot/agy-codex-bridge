@@ -1,8 +1,8 @@
-# agy-codex-bridge (v2.0)
+# agy-codex-bridge (v2.1)
 
 **Antigravity ↔ Codex 双向自动化派发、独立盲写方案与持续验收工作流**（并支持按需扩展接入其他 CLI Agent）。
 
-- **正向（Antigravity → Codex）**：走官方 `codex app-server --stdio` JSON-RPC v2（**绝不用裸 `codex exec`**），派出的线程在 **Codex 桌面客户端侧边栏直接可见**，支持异步通知唤醒与 `codex resume <THREAD_ID>` 随时接管。
+- **正向（Antigravity → Codex）**：默认通过官方 `codex exec --json` / `codex exec resume --json`（`source=exec`）静默运行，**不在 Codex 桌面客户端侧边栏刷屏显示**，同时完整保留 `THREAD_ID` 供原线程持续 `resume` 修复与终端 `codex resume <THREAD_ID>` 接管（如需偶尔在桌面端看到，可加 `--visible` 切换为 `app-server`）。
 - **反向（Codex → Antigravity）**：走官方 `agy --print --output-format json`，支持按 `CONVERSATION_ID` 续跑与原生 `--mode plan` 硬只读模式。
 - **双边统一护栏与工作流**：
   - **防子助手嵌套互调（退出码 `5`）**：环境变量 `AGENT_BRIDGE_DEPTH` + Prompt 双层锁，彻底杜绝双向互调无限套娃（`--force` 也不可绕过）。
@@ -66,7 +66,7 @@ bash install.sh
 | 组件 | 安装位置 | 作用 |
 | :--- | :--- | :--- |
 | 共用护栏 & 扩展桥接 | `~/.local/share/agent-bridge/bridge_guard.py`<br>`~/.local/share/agent-bridge/extra_bridge.py` | 防嵌套（退出码 5）、失败冷却（退出码 6）、盲写方案封装及扩展 Agent 调度 |
-| Antigravity 侧插件 | `~/.gemini/config/plugins/codex-dispatch/` | `codex_bridge.py`（`app-server` 桥接）+ `SKILL.md` + `rules/AGENTS.md` |
+| Antigravity 侧插件 | `~/.gemini/config/plugins/codex-dispatch/` | `codex_bridge.py`（默认隐藏静默 `exec` 模式，可选 `--visible`）+ `SKILL.md` + `rules/AGENTS.md` |
 | Codex 侧技能与规则 | `~/.codex/skills/agy-dispatch/`<br>`~/.codex/AGENTS.md`（幂等追加，保留原内容） | `agy_bridge.py`（`agy` CLI 桥接）+ `SKILL.md` + 全局规则 |
 | 扩展 Agent 注册表 | `~/.config/agent-bridge/extra_agents.json` | 仅在选择「需要」时生成，随时可用 `extra_bridge.py add/remove/list` 增删 |
 

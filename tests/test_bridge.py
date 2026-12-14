@@ -48,7 +48,10 @@ def test_compile() -> None:
     for sc in scripts:
         cp = subprocess.run([sys.executable, "-m", "py_compile", str(sc)], capture_output=True, text=True)
         assert cp.returncode == 0, f"py_compile failed for {sc}: {cp.stderr}"
-    print("[PASS] py_compile all scripts")
+    # Verify hidden-by-default & optional --visible flag exist in codex_bridge.py CLI
+    cp_help = run_py(REPO_ROOT / "antigravity" / "codex-dispatch" / "scripts" / "codex_bridge.py", ["run", "--help"])
+    assert cp_help.returncode == 0 and "--visible" in cp_help.stdout
+    print("[PASS] py_compile all scripts + --visible flag check")
 
 
 def test_install_modes() -> None:
